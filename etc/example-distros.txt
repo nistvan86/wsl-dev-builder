@@ -6,3 +6,26 @@
   -Packages @('github', 'nodejs:v0.40.6', 'codex', 'bazelisk:v1.29.0', '86box:v6.0', 'git-completion') `
   -ImageName 'ubuntu-dev-retroos' `
   -ImageComment 'RetroOS development environment: C/C++ and Clang toolchains, CMake, X11/Wayland development headers, NASM/ext4/Python/archive utilities, xorriso, QEMU, OVMF/GRUB/FAT image tooling, pinned Bazelisk v1.29.0, GitHub CLI, Codex, and 86Box with matching ROMs.'
+
+- SceneVis Theia development
+
+SceneVis Theia requires pnpm and Playwright with Chromium and its native Ubuntu
+dependencies. Both build commands below include these modules. pnpm is installed
+globally in the default Node.js environment. The Playwright module installs
+Chromium as ubuntu and verifies it with a headless screenshot during the build.
+
+& .\build.ps1 `
+  -Packages @('github', 'nodejs', 'codex', 'git-completion', 'pnpm', 'playwright') `
+  -BaseUtilities @('build-essential', 'python3', 'git', 'curl', 'ca-certificates') `
+  -ImageName 'scenevis-theia'
+
+./build-incus.sh --publish --replace-published --image-name scenevis-theia \
+  --package github --package nodejs --package codex --package git-completion \
+  --package openssh-server --package pnpm --package playwright \
+  --base-utility build-essential --base-utility python3 --base-utility git \
+  --base-utility curl --base-utility ca-certificates
+
+./launch-incus.sh scenevis-theia scenevis-theia-dev
+./enable-incus-ssh.sh scenevis-theia-dev ~/.ssh/id_ed25519.pub
+incus devshell scenevis-theia-dev
+ssh scenevis-theia-dev
