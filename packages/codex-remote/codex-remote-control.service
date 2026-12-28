@@ -1,0 +1,17 @@
+[Unit]
+Description=Codex Remote Control
+ConditionPathExists=/home/ubuntu/.local/state/wsl-dev-builder/onboarding-complete
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+Environment=HOME=/home/ubuntu
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/ubuntu/.local/bin/codex remote-control --no-daemon
+KillSignal=SIGINT
+Restart=always
+RestartSec=10s
+UMask=0077

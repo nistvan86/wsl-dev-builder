@@ -15,12 +15,13 @@ globally in the default Node.js environment. The Playwright module installs
 Chromium as ubuntu and verifies it with a headless screenshot during the build.
 
 & .\build.ps1 `
-  -Packages @('github', 'nodejs', 'codex', 'git-completion', 'pnpm', 'playwright') `
+  -Packages @('github', 'nodejs', 'codex', 'codex-remote', 'git-completion', 'pnpm', 'playwright') `
   -BaseUtilities @('build-essential', 'python3', 'git', 'curl', 'ca-certificates', 'jq') `
   -ImageName 'scenevis-theia'
 
 ./build-incus.sh --publish --replace-published --image-name scenevis-theia \
-  --package github --package nodejs --package codex --package git-completion \
+  --package github --package nodejs --package codex --package codex-remote \
+  --package git-completion \
   --package openssh-server --package pnpm --package playwright \
   --base-utility build-essential --base-utility python3 --base-utility git \
   --base-utility curl --base-utility ca-certificates --base-utility jq

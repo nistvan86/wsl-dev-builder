@@ -19,10 +19,6 @@ if [[ -d "$init_directory" ]]; then
 fi
 
 onboard_directory=/usr/local/lib/wsl-dev-builder/onboard.d
-if [[ ! -d "$onboard_directory" ]]; then
-  printf '[onboard] no onboarding scripts are installed\n'
-  exit 0
-fi
 
 reset_tty() {
   if [[ -c /dev/tty ]]; then stty sane </dev/tty >/dev/null 2>&1 || true; fi
@@ -52,4 +48,11 @@ else
   done
 fi
 
+# Shared by the Incus first-shell hook and services that wait for onboarding.
+(
+  umask 077
+  state="$HOME/.local/state/wsl-dev-builder"
+  mkdir -p -- "$state"
+  touch -- "$state/onboarding-complete"
+)
 printf '[onboard] completed for %s\n' "${WSL_DISTRO_NAME:-this distro}"

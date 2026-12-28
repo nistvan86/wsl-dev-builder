@@ -16,3 +16,5 @@ The default modules are `github`, `nodejs`, `codex`, and `git-completion`. The d
 Modules live under [`packages/`](packages/). Select them as `name` or `name:version` where a module supports version selection. Dependencies are resolved automatically. For example, selecting `codex` also installs `nodejs`, which provides Node.js LTS through nvm.
 
 Selected modules can add first-shell onboarding prompts. GitHub and Codex authentication takes place inside each running instance as `ubuntu`, and reusable images contain no credentials.
+
+Add the optional `codex-remote` module with `-AddPackages codex-remote` on WSL or `--add-package codex-remote` on Incus. It depends on `codex`. Sign in to Codex during onboarding to connect the instance. After onboarding succeeds, systemd starts Codex Remote Control as `ubuntu` and starts it again on subsequent instance boots. View startup and connection status inside the instance with `journalctl -b -u codex-remote-control.service`.

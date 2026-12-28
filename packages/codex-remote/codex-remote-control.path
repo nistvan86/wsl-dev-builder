@@ -1,0 +1,8 @@
+[Unit]
+Description=Start Codex Remote Control after onboarding
+
+[Path]
+PathExists=/home/ubuntu/.local/state/wsl-dev-builder/onboarding-complete
+
+[Install]
+WantedBy=paths.target

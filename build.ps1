@@ -63,7 +63,7 @@ function Write-LinuxList {
 
 function ConvertTo-LinuxLineEndings {
     param([Parameter(Mandatory)][string]$Root)
-    $textExtensions = @('.conf', '.sh', '.txt')
+    $textExtensions = @('.conf', '.path', '.service', '.sh', '.txt')
     $textFiles = Get-ChildItem -LiteralPath $Root -File -Recurse | Where-Object {
         $_.Extension -in $textExtensions -or $_.Name -eq 'onboard-agent-distro'
     }
