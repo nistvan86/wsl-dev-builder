@@ -17,4 +17,6 @@ Modules live under [`packages/`](packages/). Select them as `name` or `name:vers
 
 Selected modules can add first-shell onboarding prompts. GitHub and Codex authentication takes place inside each running instance as `ubuntu`, and reusable images contain no credentials.
 
+Add `preview` to share a running service over the LAN, or `codex-preview` to include the wrapper and a user-level Codex skill for sharing preview links. The [LAN preview guide](docs/preview.md) covers sish host setup and per-instance authorization.
+
 Add the optional `codex-remote` module with `-AddPackages codex-remote` on WSL or `--add-package codex-remote` on Incus. It depends on `codex`. Sign in to Codex during onboarding to connect the instance. After onboarding succeeds, systemd starts Codex Remote Control as `ubuntu` and starts it again on subsequent instance boots. View startup and connection status inside the instance with `journalctl -b -u codex-remote-control.service`.
