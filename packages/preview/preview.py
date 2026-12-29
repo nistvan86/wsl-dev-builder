@@ -175,10 +175,12 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGHUP, terminate)
     parser = argparse.ArgumentParser(
-        usage="preview [--protocol {http,tcp,ws}] PORT -- COMMAND [ARG ...]"
+        usage="preview [--protocol {http,tcp,ws}] [--remote-port PORT] PORT -- COMMAND [ARG ...]"
     )
     parser.add_argument("--protocol", choices=("http", "tcp", "ws"),
                         help="URL scheme for the printed address and PREVIEW_URL (default: http for TCP tunnels)")
+    parser.add_argument("--remote-port", type=int,
+                        help="request a specific TCP port on the relay instead of using the profile")
     parser.add_argument("port", type=int)
     arguments = sys.argv[1:]
     separator = arguments.index("--") if "--" in arguments else len(arguments)
@@ -186,13 +188,19 @@ def main():
     command = arguments[separator + 1:]
     if not 1 <= args.port <= 65535 or not command:
         parser.error("expected a port from 1 to 65535 and -- COMMAND")
-    remote = int((PROFILE / "preview-port").read_text())
+    remote = args.remote_port
+    if remote is None:
+        remote = int((PROFILE / "preview-port").read_text())
+    elif not 1 <= remote <= 65535 or remote in (80, 443):
+        parser.error("--remote-port requires a TCP port from 1 to 65535 other than 80 or 443")
     forward = f"{remote}:127.0.0.1:{args.port}"
     ssh = ["ssh", "-F", str(PROFILE / "preview.conf"), "-T", "-R", forward,
            "preview", "log-format=json"]
     tunnel, master = start_tunnel(ssh)
     try:
         url = endpoint(tunnel, args.protocol)
+        if args.remote_port is not None and not url.endswith(f":{remote}"):
+            raise RuntimeError(f"relay did not assign the requested port {remote}")
         print(f"Preview: {url}", file=sys.stderr, flush=True)
         return run_app(command, url, tunnel)
     finally:

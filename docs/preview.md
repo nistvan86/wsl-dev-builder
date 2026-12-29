@@ -133,4 +133,16 @@ Open the address printed after `Preview:` from a LAN client. The child receives 
 
 Ctrl+C stops the foreground service and closes the tunnel. If the tunnel drops, the wrapper hangs up the app's terminal. Keep the app in the foreground so it responds to hangup.
 
+## Keep a preview running after logout
+
+The SSH profile checks the relay every 15 seconds and disconnects after three unanswered checks. To recover from a disconnect, run the wrapper in a systemd user service with `Restart=on-failure` and `RestartSec=5s`. Enable lingering for the instance user with `loginctl enable-linger ubuntu` as root. The service restarts the app and tunnel together.
+
+To keep the same URL on retry, replace `--bind-random-ports` with `--bind-random-ports=false` in the sish unit and restart sish when no other tunnels are active. Keep the allowed range above and leave `--force-requested-ports` off so that automatic port requests still work. Use an available port from that range in the service command.
+
+```ini
+ExecStart=/usr/local/bin/preview --remote-port 25057 3000 -- /path/to/your-server
+```
+
+The wrapper checks the announced port before starting the app. If the port is busy, the service retries until it becomes available. Ordinary previews still request an automatic port. Stop the service explicitly with `systemctl --user stop NAME.service` when the review ends.
+
 If SSH fails, check `journalctl --user -u sish.service -n 50` on the host. For a host key mismatch, verify the host identity before replacing the pin. If the URL appears but the page fails to load, check the app on instance loopback, then check the LAN firewall and the announced address.
