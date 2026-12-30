@@ -1,216 +1,237 @@
 #!/usr/bin/python3
-"""Run a command for the lifetime of a sish preview."""
+"""Client for the per-user preview daemon."""
 import argparse
-import ctypes
-import fcntl
+import base64
 import json
 import os
-from pathlib import Path
-import pty
 import select
 import signal
-import subprocess
+import socket
+import struct
 import sys
 import termios
-import time
 import tty
-
-PROFILE = Path.home() / ".ssh"
-PR_SET_PDEATHSIG = 1
+from contextlib import contextmanager
 
 
-def start_tunnel(ssh):
-    parent = os.getpid()
-    libc = ctypes.CDLL(None, use_errno=True)
-    # A private controlling terminal gives SSH a hangup when the wrapper
-    # disappears, even in containers that deny process-to-process signals.
-    master, slave = pty.openpty()
-
-    def prepare_child():
-        # This wrapper is single-threaded. Arm the signal before exec and
-        # check for reparenting during the gap between fork and prctl.
-        if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
-            raise OSError(ctypes.get_errno(), "cannot set parent-death signal")
-        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-        os.close(slave)
-        if os.getppid() != parent:
-            os._exit(1)
-
+def port_number(value):
     try:
-        tunnel = subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  start_new_session=True, pass_fds=(slave,),
-                                  preexec_fn=prepare_child)
-    except BaseException:
-        os.close(master)
-        raise
-    finally:
-        os.close(slave)
-    return tunnel, master
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a port number") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
 
 
-def stop_tunnel(tunnel, master):
-    # A second interrupt must not cut short cleanup or replace the app status.
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, signal.SIG_IGN)
-
-    def attempt(action, *args):
-        try:
-            action(*args)
-        except (BrokenPipeError, ProcessLookupError):
-            pass
-        except (OSError, ValueError) as error:
-            print(f"preview: SSH cleanup: {error}", file=sys.stderr)
-
-    def exited(timeout):
-        try:
-            tunnel.wait(timeout=timeout)
-            return True
-        except subprocess.TimeoutExpired:
-            return False
-        except OSError as error:
-            print(f"preview: SSH wait: {error}", file=sys.stderr)
-            return False
-
-    # Preserve sish's in-band Ctrl+C shutdown and independently close stdin
-    # even if the SSH process has already closed its end of the pipe.
-    attempt(tunnel.stdin.write, b"\x03")
-    attempt(tunnel.stdin.close)
-    if not exited(5):
-        attempt(tunnel.terminate)
-        if not exited(1):
-            attempt(tunnel.kill)
-    attempt(os.close, master)
-    if not exited(1):
-        print("preview: SSH did not exit after cleanup", file=sys.stderr)
-    attempt(tunnel.stdout.close)
+def remote_port(value):
+    port = port_number(value)
+    if port in (80, 443):
+        raise argparse.ArgumentTypeError("remote TCP port cannot be 80 or 443")
+    return port
 
 
-def endpoint(tunnel, protocol):
-    deadline = time.monotonic() + 10
-    pending = b""
-    while True:
-        ready, _, _ = select.select([tunnel.stdout], [], [], max(0, deadline - time.monotonic()))
-        if not ready:
-            raise TimeoutError("timed out waiting for sish")
-        chunk = os.read(tunnel.stdout.fileno(), 8192)
-        if not chunk:
-            raise RuntimeError("SSH exited before announcing a tunnel")
-        pending += chunk
-        while b"\n" in pending:
-            line, pending = pending.split(b"\n", 1)
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event.get("msg") == "forwarding started":
-                if event.get("url"):
-                    url = event["url"]
-                    if protocol is None:
-                        return url
-                    return protocol + "://" + url.split("://", 1)[1]
-                if event.get("forwardingType") == "TCP":
-                    return (protocol or "http") + "://" + event["addr"]
+def nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return number
 
 
-def run_app(command, url, tunnel):
-    interactive = os.isatty(0) and os.isatty(1)
-    if interactive:
-        settings = termios.tcgetattr(0)
-        size = termios.tcgetwinsize(0)
-    # A controlling terminal lets us hang up the app even when AppArmor
-    # denies kill(2). Preserve the original streams for noninteractive runs.
-    streams = [] if interactive else [os.dup(fd) for fd in range(3)]
-    pid, master = pty.fork()
-    if pid == 0:
-        try:
-            for fd, original in enumerate(streams):
-                os.dup2(original, fd)
-                os.close(original)
-            os.environ["PREVIEW_URL"] = url
-            os.execvp(command[0], command)
-        except OSError as error:
-            print(f"preview: {error}", file=sys.stderr)
-            os._exit(127)
-    for fd in streams:
-        os.close(fd)
-    app = os.pidfd_open(pid)
-    sources = [app, tunnel.stdout]
-    try:
-        if interactive:
-            termios.tcsetwinsize(master, size)
-            tty.setraw(0)
-            sources.extend([0, master])
-        while True:
-            ready, _, _ = select.select(sources, [], [])
-            if app in ready:
-                status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-                return status if status >= 0 else 128 - status
-            if tunnel.stdout in ready and not os.read(tunnel.stdout.fileno(), 8192):
-                raise RuntimeError("tunnel disconnected")
-            if 0 in ready:
-                data = os.read(0, 8192)
-                if data:
-                    os.write(master, data)
-                else:
-                    sources.remove(0)
-            if master in ready:
-                try:
-                    data = os.read(master, 8192)
-                except OSError:
-                    sources.remove(master)
-                else:
-                    os.write(1, data)
-    finally:
-        os.close(master)
-        os.close(app)
-        if interactive:
-            termios.tcsetattr(0, termios.TCSADRAIN, settings)
+def request_from_args(arguments):
+    operations = ("list", "status", "attach", "logs", "stop", "restart")
+    if arguments and arguments[0] in operations:
+        op = arguments[0]
+        parser = argparse.ArgumentParser(prog=f"preview {op}")
+        if op in ("list", "status"):
+            parser.add_argument("--json", action="store_true")
+        if op == "stop":
+            group = parser.add_mutually_exclusive_group(required=True)
+            group.add_argument("port", type=port_number, nargs="?")
+            group.add_argument("--all", action="store_true")
+        elif op != "list":
+            parser.add_argument("port", type=port_number)
+        if op == "logs":
+            parser.add_argument("--tail", type=nonnegative, default=100)
+            parser.add_argument("--follow", action="store_true")
+        args = parser.parse_args(arguments[1:])
+        request = {"op": op}
+        if getattr(args, "port", None) is not None:
+            request["port"] = args.port
+        if getattr(args, "all", False):
+            request["all"] = True
+        if op == "logs":
+            request.update(tail=args.tail, follow=args.follow)
+        return request, getattr(args, "json", False)
 
-
-def terminate(signum, frame):
-    raise SystemExit(128 + signum)
-
-
-def main():
-    signal.signal(signal.SIGTERM, terminate)
-    signal.signal(signal.SIGHUP, terminate)
     parser = argparse.ArgumentParser(
-        usage="preview [--protocol {http,tcp,ws}] [--remote-port PORT] PORT -- COMMAND [ARG ...]"
+        prog="preview",
+        usage="preview [--detach] [--protocol {http,tcp,ws}] [--remote-port PORT] PORT -- COMMAND [ARG ...]",
+        epilog="Management commands: list, status, attach, logs, stop, restart",
     )
-    parser.add_argument("--protocol", choices=("http", "tcp", "ws"),
-                        help="URL scheme for the printed address and PREVIEW_URL (default: http for TCP tunnels)")
-    parser.add_argument("--remote-port", type=int,
-                        help="request a specific TCP port on the relay instead of using the profile")
-    parser.add_argument("port", type=int)
-    arguments = sys.argv[1:]
+    parser.add_argument("-d", "--detach", action="store_true")
+    parser.add_argument("--protocol", choices=("http", "tcp", "ws"))
+    parser.add_argument("--remote-port", type=remote_port)
+    parser.add_argument("port", type=port_number)
     separator = arguments.index("--") if "--" in arguments else len(arguments)
     args = parser.parse_args(arguments[:separator])
     command = arguments[separator + 1:]
-    if not 1 <= args.port <= 65535 or not command:
-        parser.error("expected a port from 1 to 65535 and -- COMMAND")
-    remote = args.remote_port
-    if remote is None:
-        remote = int((PROFILE / "preview-port").read_text())
-    elif not 1 <= remote <= 65535 or remote in (80, 443):
-        parser.error("--remote-port requires a TCP port from 1 to 65535 other than 80 or 443")
-    forward = f"{remote}:127.0.0.1:{args.port}"
-    ssh = ["ssh", "-F", str(PROFILE / "preview.conf"), "-T", "-R", forward,
-           "preview", "log-format=json"]
-    tunnel, master = start_tunnel(ssh)
+    if not command:
+        parser.error("expected -- COMMAND after the local port")
+    return {
+        "op": "start", "port": args.port, "detach": args.detach,
+        "protocol": args.protocol, "remote_port": args.remote_port,
+        "command": command, "cwd": os.getcwd(), "env": dict(os.environ),
+    }, False
+
+
+def send_message(sock, message):
+    sock.sendall(json.dumps(message, ensure_ascii=True).encode() + b"\n")
+
+
+def connect():
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = os.path.join(runtime, "preview", "daemon.sock")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        url = endpoint(tunnel, args.protocol)
-        if args.remote_port is not None and not url.endswith(f":{remote}"):
-            raise RuntimeError(f"relay did not assign the requested port {remote}")
-        print(f"Preview: {url}", file=sys.stderr, flush=True)
-        return run_app(command, url, tunnel)
+        sock.connect(path)
+        credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _, uid, _ = struct.unpack("3i", credentials)
+        if uid != os.getuid():
+            raise PermissionError("daemon peer is owned by a different user")
+    except OSError as error:
+        sock.close()
+        raise RuntimeError(
+            f"cannot connect to preview daemon at {path}: {error}. "
+            "Check systemctl --user status preview.service and journalctl --user -u preview.service; "
+            "run preview-setup or systemctl --user start preview.service."
+        ) from error
+    return sock
+
+
+@contextmanager
+def detach_keys(enabled):
+    # Keep ISIG enabled so Ctrl+C is delivered as SIGINT.
+    settings = None
+    if enabled and os.isatty(0):
+        settings = termios.tcgetattr(0)
+        tty.setcbreak(0, termios.TCSANOW)
+    try:
+        yield settings is not None
     finally:
-        stop_tunnel(tunnel, master)
+        if settings is not None:
+            termios.tcsetattr(0, termios.TCSANOW, settings)
+
+
+def print_result(op, data, as_json):
+    if as_json:
+        print(json.dumps(data, indent=2))
+    elif op == "list":
+        for item in data:
+            print(f"{item.get('port')}  {item.get('state')}  {item.get('url') or '-'}  "
+                  f"{item.get('command') or '-'}  {item.get('cwd') or '-'}  {item.get('started_at') or '-'}")
+    elif op == "status":
+        for key in ("port", "url", "state", "command", "cwd", "started_at", "app_pid",
+                    "tunnel_pid", "attached", "exit_code", "reason"):
+            print(f"{key}: {data.get(key) if data.get(key) is not None else '-'}")
+    else:
+        print(data)
+
+
+def output_event(event, logs):
+    data = base64.b64decode(event["data"], validate=True)
+    stream = event.get("stream")
+    if logs:
+        # Keep each captured chunk intact, including partial lines.
+        prefix = f"{event.get('time', '-')} {stream}: ".encode()
+        sys.stdout.buffer.write(prefix + data)
+        if not data.endswith(b"\n"):
+            sys.stdout.buffer.write(b"\n")
+        sys.stdout.buffer.flush()
+    else:
+        target = sys.stdout if stream == "stdout" else sys.stderr
+        target.buffer.write(data)
+        target.buffer.flush()
+
+
+def run(request, as_json):
+    op = request["op"]
+    attached = op == "attach" or (op == "start" and not request["detach"])
+    interrupt = False
+    quitting = False
+
+    def on_interrupt(signum, frame):
+        nonlocal interrupt, quitting
+        if attached:
+            interrupt = True
+        else:
+            quitting = True
+
+    def on_disconnect(signum, frame):
+        nonlocal quitting
+        quitting = True
+
+    old_handlers = {}
+    for sig, handler in ((signal.SIGINT, on_interrupt), (signal.SIGTERM, on_disconnect),
+                         (signal.SIGHUP, on_disconnect)):
+        old_handlers[sig] = signal.signal(sig, handler)
+    try:
+        with connect() as sock, detach_keys(attached) as keyboard:
+            send_message(sock, request)
+            pending = b""
+            while not quitting:
+                if interrupt:
+                    send_message(sock, {"op": "interrupt"})
+                    interrupt = False
+                # A timeout lets signal handlers take effect even if select is restarted.
+                readers = [sock, 0] if keyboard else [sock]
+                ready, _, _ = select.select(readers, [], [], 0.2)
+                if keyboard and 0 in ready:
+                    keys = os.read(0, 4096)
+                    if b"\x1d" in keys or not keys:
+                        return 0
+                if sock not in ready:
+                    continue
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise RuntimeError("daemon disconnected before completing the request")
+                pending += chunk
+                if len(pending) > 16 * 1024 * 1024:
+                    raise RuntimeError("daemon response exceeds size limit")
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    event = json.loads(line)
+                    kind = event.get("type")
+                    if kind == "ready":
+                        print(f"Preview: {event['url']}", file=sys.stderr, flush=True)
+                    elif kind == "output":
+                        output_event(event, op == "logs")
+                    elif kind == "result":
+                        print_result(op, event.get("data"), as_json)
+                        return 0
+                    elif kind == "error":
+                        print(f"preview: {event.get('message', 'daemon error')}", file=sys.stderr)
+                        return int(event.get("code") or 1)
+                    elif kind == "exit":
+                        if event.get("message"):
+                            print(f"preview: {event['message']}", file=sys.stderr)
+                        return int(event.get("code", 0))
+                    else:
+                        raise RuntimeError("unknown daemon response")
+            return 0
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+
+
+def main():
+    request, as_json = request_from_args(sys.argv[1:])
+    try:
+        return run(request, as_json)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"preview: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(130)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        sys.exit(f"preview: {error}")
+    sys.exit(main())

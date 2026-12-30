@@ -121,28 +121,93 @@ Run this on the Incus host, replacing `dev` with the instance name. Use the brid
 
 Sish watches the public key directory. Allow a few seconds for the key to load. For a different SSH port, pass `--port PORT` to `preview-setup`. On an existing instance with a preview profile, reuse its `~/.ssh/preview_ed25519.pub` for authorization. To revoke access, remove that instance's public key from `pubkeys`. Existing sessions can remain active until they close.
 
-## Try a preview
+## Install or upgrade an existing instance
 
-Inside the instance, run the following in a directory containing only files you want to share.
+The image modules install the daemon, CLI, setup command and user service automatically. Select `preview` for the tools or `codex-preview` for the tools and agent skill. The installer enables lingering for `ubuntu` so its service can run after logout. Check it with
+
+```bash
+loginctl show-user ubuntu -p Linger
+```
+
+For an in-place upgrade, first stop any legacy per-preview services and disable their units. Replace `NAME` with each legacy unit name, and remove its user unit file if one was created. Also stop any legacy foreground wrappers before installing the new version.
+
+```bash
+systemctl --user disable --now NAME.service
+systemctl --user daemon-reload
+```
+
+From the project checkout, as root, install the dependencies and provision the service. Changes to the daemon or its unit restart the service and stop running previews.
+
+```bash
+apt-get update
+xargs -r apt-get install -y -- < packages/preview/system-packages.txt
+bash packages/preview/provision.sh
+```
+
+Refresh the agent skill separately if installed:
+
+```bash
+bash packages/codex-preview/provision.sh
+```
+
+The existing SSH identity, host pin and preview profile remain in place. To remove the installation, run as root:
+
+```bash
+bash /usr/local/lib/wsl-dev-builder/preview/uninstall.sh
+```
+
+Uninstall preserves SSH profiles and lingering. The optional `--disable-linger` flag also disables lingering for `ubuntu` and can affect other user services. Remove `~/.agents/skills/preview` as `ubuntu` if the skill is no longer needed.
+
+An existing relay needs no changes. For an existing customized SSH profile, reuse its public key for authorization. Repeating `preview-setup` with the same generated profile and pin returns the existing key. Conflicting profiles are left unchanged.
+
+The installer enables the user service and starts it when systemd is available. The setup command also verifies the service and lingering.
+
+## Run and manage previews
+
+The daemon launches each application and its SSH tunnel as one unit. If either exits, the other is stopped. Client disconnects leave the unit running. The daemon stops its previews on shutdown or failure, and a daemon restart or host reboot does not restore them. Individual previews do not restart automatically.
 
 ```bash
 preview 3000 -- python3 -m http.server 3000 --bind 127.0.0.1
+preview --protocol ws 3000 -- /path/to/server
+preview --remote-port 25057 -d 3000 -- /path/to/server
+preview -d 3000 -- /path/to/server
+preview list
+preview status 3000
+preview attach 3000
+preview logs 3000 --tail 100
+preview logs 3000 --follow
+preview restart 3000
+preview stop 3000
+preview stop --all
 ```
 
-Open the address printed after `Preview:` from a LAN client. The child receives the same base URL in `PREVIEW_URL`. Append the app's route when sharing a link. Each launch can assign a different port. Use `--protocol ws` or `--protocol tcp` before the port to change the URL scheme. The tunnel forwards TCP bytes in all three cases.
+Use `--detach` in place of `-d` for detached startup. Commands after `--` are passed directly to the application. To use shell syntax, explicitly launch a shell as the child command.
 
-Ctrl+C stops the foreground service and closes the tunnel. If the tunnel drops, the wrapper hangs up the app's terminal. Keep the app in the foreground so it responds to hangup.
+Foreground startup attaches by default. Application stdout and stderr retain their stream identity. Attachment is output-only. Ctrl+C stops the preview. Ctrl+] detaches in an interactive terminal. Closing the terminal or terminating the client detaches. Ctrl+C during log following only stops the log client. Detached startup waits for process launch and tunnel establishment. Check application readiness separately.
 
-## Keep a preview running after logout
+The CLI announces `Preview: <actual-url>` on stderr after startup and restart. The application receives that URL in `PREVIEW_URL`. Append the app's route when sharing a link. The default URL scheme is HTTP. `--protocol ws` and `--protocol tcp` change the displayed scheme while forwarding TCP bytes. Requested remote ports depend on relay availability. Startup fails if the relay assigns a different port than explicitly requested. Restart uses the original in-memory command, directory, environment and forwarding settings, and may assign a different URL.
 
-The SSH profile checks the relay every 15 seconds and disconnects after three unanswered checks. To recover from a disconnect, run the wrapper in a systemd user service with `Restart=on-failure` and `RestartSec=5s`. Enable lingering for the instance user with `loginctl enable-linger ubuntu` as root. The service restarts the app and tunnel together.
+Use `preview list --json` or `preview status 3000 --json` for automation. For Codex, start detached, verify the application is ready on loopback, inspect status and logs, and share the current announced URL. Stop previews when the review ends.
 
-To keep the same URL on retry, replace `--bind-random-ports` with `--bind-random-ports=false` in the sish unit and restart sish when no other tunnels are active. Keep the allowed range above and leave `--force-requested-ports` off so that automatic port requests still work. Use an available port from that range in the service command.
+## Operation and troubleshooting
 
-```ini
-ExecStart=/usr/local/bin/preview --remote-port 25057 3000 -- /path/to/your-server
+The daemon supports 32 active previews and retains up to 16 recently ended previews. Each preview retains up to 512 KiB or 2,048 output chunks, whichever is reached first. Logs default to the last 100 lines. The daemon limits connections to 64 and disconnects slow observers. Logs and restart configuration live in memory and disappear when the daemon stops.
+
+```bash
+systemctl --user status preview.service
+journalctl --user -u preview.service -n 50
+preview status 3000
+preview logs 3000
 ```
 
-The wrapper checks the announced port before starting the app. If the port is busy, the service retries until it becomes available. Ordinary previews still request an automatic port. Stop the service explicitly with `systemctl --user stop NAME.service` when the review ends.
+For noninteractive shells without a user bus address, run the following as `ubuntu` and verify lingering if the manager is unavailable.
 
-If SSH fails, check `journalctl --user -u sish.service -n 50` on the host. For a host key mismatch, verify the host identity before replacing the pin. If the URL appears but the page fails to load, check the app on instance loopback, then check the LAN firewall and the announced address.
+```bash
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+systemctl --user status preview.service
+```
+
+For SSH failures, check the host's `journalctl --user -u sish.service -n 50` and the instance's authorized public key. Verify the host identity before replacing a mismatched pin. If the URL appears but the app fails to load, check the app on instance loopback and the LAN firewall and announced address. The daemon uses cgroup v2 delegation for process cleanup and requires systemd support for `DelegateSubgroup=manager` (systemd 255 or newer).
+
+The checkout includes `tests/preview.sh` for local checks and `tests/preview-systemd.sh` for systemd integration checks. Review their prerequisites before running them in a test instance.

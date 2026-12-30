@@ -1,0 +1,22 @@
+[Unit]
+Description=Manage local application previews and sish tunnels
+
+[Service]
+Type=notify
+ExecStart=/usr/local/lib/wsl-dev-builder/preview/daemon.py --managed
+ExecStop=/usr/local/lib/wsl-dev-builder/preview/daemon.py --shutdown
+ExecStopPost=/usr/local/lib/wsl-dev-builder/preview/daemon.py --cleanup
+RuntimeDirectory=preview
+RuntimeDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+Delegate=yes
+DelegateSubgroup=manager
+KillMode=control-group
+Restart=on-failure
+RestartSec=2
+TimeoutStartSec=15s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=default.target
