@@ -30,7 +30,7 @@ MAX_REQUEST = 2 * 1024 * 1024
 MAX_HISTORY = 512 * 1024
 MAX_CHUNKS = 2048
 CHUNK_SIZE = 8192
-ACTIVE = {"starting", "running", "stopping"}
+ACTIVE = {"starting", "running", "restarting", "stopping"}
 
 
 def timestamp():
@@ -223,7 +223,9 @@ class Preview:
         self.started_at = timestamp()
         self.url = self.reason = self.code = None
         self.app = self.tunnel = None
-        self.masters = []
+        self.app_group = self.group / "app" if self.group else None
+        self.restart_result = None
+        self.masters = {}
         self.pipes = {}
         self.pending = b""
         self.ssh_error = ""
@@ -244,7 +246,7 @@ class Preview:
                     reason=self.reason)
 
     def watch(self, process, master, stdout, stderr):
-        self.masters.append(master)
+        self.masters[process] = master
         loop = asyncio.get_running_loop()
         for pipe, stream in ((process.stdout, stdout), (process.stderr, stderr)):
             os.set_blocking(pipe.fileno(), False)
@@ -300,14 +302,74 @@ class Preview:
             self.changed.clear()
             await self.changed.wait()
 
-    async def supervise(self):
-        # Reject a port already served by a different process before opening SSH.
+    def check_port(self):
         with socket.socket() as check:
             check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 check.bind(("127.0.0.1", self.port))
             except OSError as error:
                 raise PreviewError(f"cannot use local port {self.port}: {error.strerror}") from None
+
+    def launch_app(self, url):
+        if self.app_group:
+            self.app_group.mkdir()
+        env = dict(self.request["env"], PREVIEW_URL=url)
+        try:
+            self.app, master = spawn(self.request["command"], self.app_group, stdin=subprocess.DEVNULL,
+                                     cwd=self.request["cwd"], env=env)
+        except OSError as error:
+            if error.filename == self.request["cwd"]:
+                self.reason = f"cannot enter application working directory: {error.strerror}"
+            else:
+                executable = os.path.basename(self.request["command"][0])[:128]
+                self.reason = f"cannot execute {executable!r}: {error.strerror}"
+            self.code = 127 if isinstance(error, FileNotFoundError) else 1
+            return False
+        self.watch(self.app, master, "stdout", "stderr")
+        return True
+
+    async def restart_app(self):
+        # Reserve synchronously. Only the supervisor ever replaces children,
+        # even when the requesting client disconnects mid-operation.
+        if self.state != "running" or self.app.poll() is not None:
+            raise PreviewError(f"preview {self.port} has no running app available for restart ({self.state})")
+        self.state = "restarting"
+        self.restart_result = asyncio.get_running_loop().create_future()
+        self.changed.set()
+        if not await asyncio.shield(self.restart_result):
+            raise PreviewError(f"application restart failed: {self.reason}")
+
+    def check_tunnel(self):
+        if self.tunnel.poll() is not None or self.tunnel.stdout.closed:
+            raise PreviewError("SSH tunnel disconnected")
+
+    async def replace_app(self):
+        self.history.add("preview", b"restarting application\n")
+        await self.cleanup(app_only=True)
+        self.finish_pipes((self.app.stdout, self.app.stderr))
+        self.app = None
+        if self.stop.is_set():
+            return False
+        self.check_tunnel()
+        self.check_port()
+        if not self.launch_app(self.url):
+            return False
+        # Catch immediate failures (e.g. configuration or bind errors) without
+        # assuming that a launched application is ready to serve requests.
+        await asyncio.sleep(.25)
+        if self.stop.is_set():
+            return False
+        self.check_tunnel()
+        if self.app.poll() is not None:
+            raise PreviewError(f"replacement exited during startup with status {self.app.returncode}")
+        self.state = "running"
+        self.history.add("preview", b"application restarted\n")
+        self.restart_result.set_result(True)
+        self.restart_result = None
+        return True
+
+    async def supervise(self):
+        self.check_port()
         if self.group:
             await remove_group(self.group)
             self.group.mkdir()
@@ -320,19 +382,8 @@ class Preview:
             return
         if self.tunnel.poll() is not None:
             raise PreviewError("SSH exited during startup")
-        env = dict(self.request["env"], PREVIEW_URL=url)
-        try:
-            self.app, master = spawn(self.request["command"], self.group, stdin=subprocess.DEVNULL,
-                                     cwd=self.request["cwd"], env=env)
-        except OSError as error:
-            if error.filename == self.request["cwd"]:
-                self.reason = f"cannot enter application working directory: {error.strerror}"
-            else:
-                executable = os.path.basename(self.request["command"][0])[:128]
-                self.reason = f"cannot execute {executable!r}: {error.strerror}"
-            self.code = 127 if isinstance(error, FileNotFoundError) else 1
+        if not self.launch_app(url):
             return
-        self.watch(self.app, master, "stdout", "stderr")
         self.url = url
         self.pending = b""
         self.state = "running"
@@ -343,50 +394,76 @@ class Preview:
                 self.code = status if status >= 0 else 128 - status
                 self.reason = f"application exited with status {self.code}"
                 return
-            if self.tunnel.poll() is not None or self.tunnel.stdout.closed:
-                raise PreviewError("SSH tunnel disconnected")
+            self.check_tunnel()
+            if self.restart_result is not None:
+                if not await self.replace_app():
+                    return
+                continue
             self.changed.clear()
             await self.changed.wait()
 
-    def signal_tree(self, sig):
-        for process in (self.app, self.tunnel):
-            if process and process.poll() is None:
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(process.pid, sig)
+    def close_master(self, process):
+        master = self.masters.pop(process, None)
+        if master is not None:
+            with suppress(OSError):
+                os.close(master)
 
-    async def wait_empty(self, seconds):
+    def finish_pipes(self, pipes):
+        for pipe in pipes:
+            if pipe not in self.pipes:
+                continue
+            # Drain the final pipe buffer even when pidfd fires before EOF.
+            for _ in range(128):
+                if pipe.closed:
+                    break
+                self.read(pipe)
+            if not pipe.closed:
+                asyncio.get_running_loop().remove_reader(pipe)
+                pipe.close()
+                self.pipes.pop(pipe, None)
+
+    async def wait_empty(self, processes, group, seconds):
         deadline = asyncio.get_running_loop().time() + seconds
         while True:
-            alive = [p for p in (self.app, self.tunnel) if p and p.poll() is None]
-            populated = self.group and self.group.exists() and "populated 1" in (
-                self.group / "cgroup.events").read_text()
+            alive = any(p.poll() is None for p in processes)
+            populated = group and group.exists() and "populated 1" in (
+                group / "cgroup.events").read_text()
             if not alive and not populated:
                 return True
             if asyncio.get_running_loop().time() >= deadline:
                 return False
             await asyncio.sleep(.04)
 
-    async def cleanup(self):
-        if self.tunnel:
+    async def cleanup(self, app_only=False):
+        group = self.app_group if app_only else self.group
+        targets = (self.app,) if app_only else (self.app, self.tunnel)
+        processes = [p for p in targets if p is not None]
+
+        def signal_tree(process, sig):
+            if process.poll() is None or not group:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, sig)
+
+        if not app_only and self.tunnel:
             with suppress(OSError):
                 self.tunnel.stdin.write(b"\x03")
             with suppress(OSError):
                 self.tunnel.stdin.close()
-        if self.app and (self.app.poll() is None or not self.group):
-            with suppress(ProcessLookupError, PermissionError):
-                os.killpg(self.app.pid, signal.SIGTERM)
-        if not await self.wait_empty(1.5):
-            self.signal_tree(signal.SIGTERM)
-            for master in self.masters:
-                with suppress(OSError):
-                    os.close(master)
-            self.masters.clear()
-            if not await self.wait_empty(1):
-                self.signal_tree(signal.SIGKILL)
-                await remove_group(self.group)
-                if not await self.wait_empty(2):
+        if self.app:
+            signal_tree(self.app, signal.SIGTERM)
+        if not await self.wait_empty(processes, group, 1.5):
+            for process in processes:
+                signal_tree(process, signal.SIGTERM)
+                self.close_master(process)
+            if not await self.wait_empty(processes, group, 1):
+                for process in processes:
+                    signal_tree(process, signal.SIGKILL)
+                await remove_group(group)
+                if not await self.wait_empty(processes, group, 2):
                     raise PreviewError("processes still present after forced shutdown")
-        await remove_group(self.group)
+        for process in processes:
+            self.close_master(process)
+        await remove_group(group)
 
     async def run(self, previous):
         self.code = 0
@@ -415,24 +492,17 @@ class Preview:
                 self.cleanup_failed = True
                 self.reason = f"cleanup failed ({type(error).__name__})"
                 self.code = self.code or 1
-            for master in self.masters:
-                with suppress(OSError):
-                    os.close(master)
-            for pipe in list(self.pipes):
-                # Drain the final pipe buffer even when pidfd fires before EOF.
-                for _ in range(128):
-                    if pipe.closed:
-                        break
-                    self.read(pipe)
-                if not pipe.closed:
-                    asyncio.get_running_loop().remove_reader(pipe)
-                    pipe.close()
+            for process in list(self.masters):
+                self.close_master(process)
+            self.finish_pipes(list(self.pipes))
             if not self.reason:
                 self.reason = "stopped by request"
             self.state = "failed" if self.code else "stopped"
             self.history.add("preview", (self.reason + "\n").encode())
             self.ready.set()
             self.done.set()
+            if self.restart_result is not None:
+                self.restart_result.set_result(False)
             for queue in self.history.observers:
                 if not queue.full():
                     queue.put_nowait(None)
@@ -541,7 +611,7 @@ class Daemon:
         if len(self.tasks) >= MAX_ACTIVE and not (previous and previous.state == "running"):
             raise PreviewError("too many active previews")
         if previous:
-            if previous.state in ("starting", "stopping"):
+            if previous.state in ("starting", "restarting", "stopping"):
                 raise PreviewError(f"preview is {previous.state}")
             previous.request_stop()
         # Reserve synchronously before any await, including during restart.
@@ -591,10 +661,15 @@ class Daemon:
                 raise PreviewError(preview.reason)
             await send(writer, "result", data=f"Stopped preview {port}")
             return
+        elif op == "restart-app":
+            await preview.restart_app()
+            await send(writer, "ready", url=preview.url)
+            await send(writer, "exit", code=0)
+            return
         elif op == "restart":
             preview = self.start(preview.request, previous=preview)
         elif op == "attach":
-            if preview.state not in ("starting", "running"):
+            if preview.state not in ("starting", "running", "restarting"):
                 raise PreviewError(f"preview is {preview.state}; inspect preview logs {port}")
         elif op == "logs":
             tail = request.get("tail", 100)

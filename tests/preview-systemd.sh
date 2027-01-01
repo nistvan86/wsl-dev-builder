@@ -99,9 +99,12 @@ wait
 APP
 chmod 0755 "$work/app"
 start_preview() {
-  local process
   pid=$(daemon_pid)
   as_ubuntu preview -d "$port" -- "$work/app" "$child"
+  read_preview
+}
+read_preview() {
+  local process
   for _ in {1..100}; do
     [[ -s "$child" ]] && break
     sleep 0.1
@@ -114,8 +117,9 @@ info = json.load(sys.stdin)
 assert info["state"] == "running"
 print(info["app_pid"], info["tunnel_pid"])
 ')
-  for process in "$app" "$tunnel" "$descendant"; do
-    grep -q "/port-$port$" "/proc/$process/cgroup"
+  grep -q "/port-$port$" "/proc/$tunnel/cgroup"
+  for process in "$app" "$descendant"; do
+    grep -q "/port-$port/app$" "/proc/$process/cgroup"
   done
 }
 
@@ -127,6 +131,15 @@ check_removed() {
 }
 
 start_preview
+original_tunnel=$tunnel
+for _ in 1 2; do
+  old_app=$app
+  old_descendant=$descendant
+  as_ubuntu preview restart-app "$port"
+  read_preview
+  [[ $tunnel == "$original_tunnel" && $app != "$old_app" ]]
+  [[ ! -e /proc/$old_app && ! -e /proc/$old_descendant ]]
+done
 printf '1\n' > "$manager/cgroup.kill"
 for _ in {1..150}; do
   replacement=$(daemon_pid)

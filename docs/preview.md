@@ -176,6 +176,7 @@ preview status 3000
 preview attach 3000
 preview logs 3000 --tail 100
 preview logs 3000 --follow
+preview restart-app 3000
 preview restart 3000
 preview stop 3000
 preview stop --all
@@ -185,7 +186,15 @@ Use `--detach` in place of `-d` for detached startup. Commands after `--` are pa
 
 Foreground startup attaches by default. Application stdout and stderr retain their stream identity. Attachment is output-only. Ctrl+C stops the preview. Ctrl+] detaches in an interactive terminal. Closing the terminal or terminating the client detaches. Ctrl+C during log following only stops the log client. Detached startup waits for process launch and tunnel establishment. Check application readiness separately.
 
-The CLI announces `Preview: <actual-url>` on stderr after startup and restart. The application receives that URL in `PREVIEW_URL`. Append the app's route when sharing a link. The default URL scheme is HTTP. `--protocol ws` and `--protocol tcp` change the displayed scheme while forwarding TCP bytes. Requested remote ports depend on relay availability. Startup fails if the relay assigns a different port than explicitly requested. Restart uses the original in-memory command, directory, environment and forwarding settings, and may assign a different URL.
+The CLI announces `Preview: <actual-url>` on stderr after startup and either kind of restart. The application receives that URL in `PREVIEW_URL`. Append the app's route when sharing a link. The default URL scheme is HTTP. `--protocol ws` and `--protocol tcp` change the displayed scheme while forwarding TCP bytes. Requested remote ports depend on relay availability. Startup fails if the relay assigns a different port than explicitly requested.
+
+### Restart during development
+
+Use `preview restart-app 3000` to reload a running application while keeping bookmarks and browser storage tied to the same origin. The daemon stops the old application tree before launching the replacement with the original command, arguments, working directory and environment. SSH stays connected throughout. The remote port, URL and `PREVIEW_URL` stay the same. Attached clients and log followers continue across the restart. Existing application connections can drop and requests can fail briefly. Verify readiness again after launch.
+
+During the `restarting` state, a second restart is rejected and an explicit stop cancels replacement. If replacement fails, the daemon closes the tunnel and records the error in `preview status 3000` and `preview logs 3000`. The command checks for immediate exit, but a later crash still ends the preview. There are no automatic retries.
+
+Use `preview restart 3000` to recreate both the application and tunnel, including after a preview has ended while its configuration is still in memory. This reuses the original forwarding settings and may assign a different URL.
 
 Use `preview list --json` or `preview status 3000 --json` for automation. For Codex, start detached, verify the application is ready on loopback, inspect status and logs, and share the current announced URL. Stop previews when the review ends.
 

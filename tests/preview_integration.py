@@ -72,6 +72,21 @@ import sys
 import time
 
 port, *args = sys.argv[1:]
+if Path("fail-" + port).exists():
+    sys.exit(9)
+if args == ["hold"]:
+    import signal
+    def shutdown(*_):
+        Path("term-" + port).touch()
+        while not Path("release-" + port).exists():
+            time.sleep(.01)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, shutdown)
+if args and args[0] == "listen":
+    import socket
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", int(port)))
+    listener.listen()
 print(json.dumps([os.getcwd(), args, os.environ["CLIENT_ONLY"], os.environ["PREVIEW_URL"]]),
       flush=True)
 print("app stderr", file=sys.stderr, flush=True)
@@ -267,6 +282,96 @@ class Preview(unittest.TestCase):
         self.gone(after["app_pid"], after["tunnel_pid"])
         self.assertEqual(self.status(first)["state"], "stopped")
         self.running(second)
+
+    def test_restart_app(self):
+        port = self.port()
+        args = ["listen", "a b", "$HOME; *", ""]
+        self.cli("-d", "--protocol", "ws", "--remote-port", 25083, *self.command(port, *args))
+        observer = self.client("attach", port)
+        follower = self.client("logs", port, "--follow")
+        original = self.running(port, 1)
+        url = "ws://127.0.0.1:25083"
+        line = json.dumps([str(self.cwd), args, "client", url]).encode()
+        def verify_output():
+            read_until(observer.stdout, line)
+            read_until(observer.stderr, b"app stderr")
+            read_until(follower.stdout, line)
+        verify_output()
+        fds = Path(f"/proc/{self.daemon.pid}/fd")
+        initial = len(list(fds.iterdir()))
+        last = original
+        for _ in range(5):
+            result = self.cli("restart-app", port, management=True)
+            self.assertEqual(result.stderr, f"Preview: {url}\n".encode())
+            verify_output()
+            self.gone(last["app_pid"])
+            last = self.running(port, 1)
+            self.assertEqual(last["tunnel_pid"], original["tunnel_pid"])
+            self.assertEqual(last["url"], url)
+            self.assertEqual(len(self.requests(port)), 1)
+            self.assertFalse((self.root / f"shutdown-{port}").exists())
+            self.assertLessEqual(len(list(fds.iterdir())), initial)
+        self.assertEqual(self.cli("logs", port).stdout.count(line), 6)
+        os.kill(last["app_pid"], signal.SIGKILL)
+        self.assertEqual(observer.wait(timeout=TIMEOUT), 137)
+        self.gone(last["app_pid"], original["tunnel_pid"])
+        self.cli("restart-app", port, failure=True)
+        self.assertEqual(len(self.requests(port)), 1)
+
+    def test_restart_app_failures(self):
+        for mode in ("missing", "exit", "conflict"):
+            port = self.port()
+            command = self.command(port)
+            if mode == "missing":
+                link = self.cwd / "temporary-command"
+                link.symlink_to(self.cwd / "example")
+                command[2] = str(link)
+            self.cli("-d", *command)
+            info = self.running(port)
+            until(lambda: b"app stderr" in self.cli("logs", port).stdout)
+            with socket.socket() as other:
+                if mode == "missing":
+                    link.unlink()
+                elif mode == "exit":
+                    (self.cwd / f"fail-{port}").touch()
+                else:
+                    other.bind(("127.0.0.1", port))
+                    other.listen()
+                result = self.cli("restart-app", port, failure=True)
+                self.assertIn(b"restart failed", result.stderr)
+                self.gone(info["app_pid"], info["tunnel_pid"])
+                self.assertEqual(self.status(port)["state"], "failed")
+                self.assertEqual(len(self.requests(port)), 1)
+
+    def test_restart_app_concurrent(self):
+        for action in ("stop", "disconnect", "tunnel"):
+            port = self.port()
+            self.cli("-d", *self.command(port, "hold"))
+            info = self.running(port)
+            until(lambda: b"app stderr" in self.cli("logs", port).stdout)
+            client = self.client("restart-app", port)
+            until((self.cwd / f"term-{port}").exists)
+            self.assertEqual(self.status(port)["state"], "restarting")
+            self.cli("restart-app", port, failure=True)
+            self.cli("restart", port, failure=True)
+            self.cli("-d", *self.command(port), failure=True)
+            if action == "stop":
+                stop = self.client("stop", port)
+                until(lambda: self.status(port)["state"] == "stopping")
+            elif action == "disconnect":
+                client.kill()
+            else:
+                os.kill(info["tunnel_pid"], signal.SIGKILL)
+            (self.cwd / f"release-{port}").touch()
+            self.assertNotEqual(client.wait(timeout=TIMEOUT), 0)
+            self.gone(info["app_pid"])
+            if action == "disconnect":
+                self.assertEqual(self.running(port)["tunnel_pid"], info["tunnel_pid"])
+                self.cli("stop", port)
+            elif action == "stop":
+                self.assertEqual(stop.wait(timeout=TIMEOUT), 0)
+            self.gone(info["tunnel_pid"])
+            self.assertEqual(len(self.requests(port)), 1)
 
     def test_profile_and_protocol(self):
         explicit = self.port()

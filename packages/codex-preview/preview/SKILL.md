@@ -1,6 +1,6 @@
 ---
 name: preview
-description: Use when starting a development service for the user to inspect, test, or interact with from outside this instance. Excludes production hosting.
+description: Use when starting or restarting a development service for the user to inspect, test, or interact with from outside this instance. Excludes production hosting.
 ---
 
 # Share a development service
@@ -21,6 +21,8 @@ Read the actual `Preview: <url>` announcement on stderr. Verify application read
 
 Use `preview list` to discover current URLs and `preview logs PORT --follow` to observe output. `preview attach PORT` follows output too. In an attached terminal Ctrl+] detaches and Ctrl+C stops the preview. Ctrl+C during log following leaves the preview running.
 
-`preview restart PORT` restarts the app and tunnel together. Check the new announcement because the URL may change. `preview stop PORT` stops both processes when the review ends.
+When a running app needs a restart during development, prefer `preview restart-app PORT`. It reuses the original command, directory and environment while keeping the SSH tunnel, URL and browser origin unchanged. Verify readiness again. If replacement fails, the tunnel closes. Check status and logs before retrying.
+
+Use `preview restart PORT` to recreate both the app and tunnel. Check the new announcement because the URL may change. `preview stop PORT` stops both processes when the review ends.
 
 If startup fails, inspect `systemctl --user status preview.service`, `journalctl --user -u preview.service -n 50`, and the preview logs. Missing SSH setup requires the host operator to authorize the instance's public key. Do not invent a URL or share a localhost link.

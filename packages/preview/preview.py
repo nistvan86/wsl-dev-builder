@@ -39,7 +39,7 @@ def nonnegative(value):
 
 
 def request_from_args(arguments):
-    operations = ("list", "status", "attach", "logs", "stop", "restart")
+    operations = ("list", "status", "attach", "logs", "stop", "restart", "restart-app")
     if arguments and arguments[0] in operations:
         op = arguments[0]
         parser = argparse.ArgumentParser(prog=f"preview {op}")
@@ -67,7 +67,7 @@ def request_from_args(arguments):
     parser = argparse.ArgumentParser(
         prog="preview",
         usage="preview [--detach] [--protocol {http,tcp,ws}] [--remote-port PORT] PORT -- COMMAND [ARG ...]",
-        epilog="Management commands: list, status, attach, logs, stop, restart",
+        epilog="Management commands: list, status, attach, logs, stop, restart, restart-app",
     )
     parser.add_argument("-d", "--detach", action="store_true")
     parser.add_argument("--protocol", choices=("http", "tcp", "ws"))
