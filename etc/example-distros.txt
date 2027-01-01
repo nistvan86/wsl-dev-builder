@@ -30,3 +30,8 @@ Chromium as ubuntu and verifies it with a headless screenshot during the build.
 ./enable-incus-ssh.sh scenevis-theia-dev ~/.ssh/id_ed25519.pub
 incus devshell scenevis-theia-dev
 ssh scenevis-theia-dev
+
+- DevArch development
+
+./build-incus.sh --publish --replace-published --image-name devarch \
+  --add-package codex-remote --add-package codex-preview --add-package codex-node

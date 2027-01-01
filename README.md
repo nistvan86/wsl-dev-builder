@@ -17,6 +17,10 @@ Modules live under [`packages/`](packages/). Select them as `name` or `name:vers
 
 Selected modules can add first-shell onboarding prompts. GitHub and Codex authentication takes place inside each running instance as `ubuntu`, and reusable images contain no credentials.
 
+Add `codex-node` with `-AddPackages codex-node` on WSL or `--add-package codex-node` on Incus. It pulls in `codex` and `nodejs`. In non-interactive shells with `~/.local/bin` on PATH, `node`, `npm` and `npx` resolve the current NVM default without loading `.bashrc`. The `local-node` skill guides Codex to prefer project scripts and installed tools.
+
+Both `codex-node` and `codex-preview` add guidance to the `ubuntu` user's `~/.codex/AGENTS.md` for their own skills. These conventions apply only inside the instance and stay out of project files and CI.
+
 Add `preview` to share a running service over the LAN, or `codex-preview` to include the wrapper and a user-level Codex skill for sharing preview links. The [LAN preview guide](docs/preview.md) covers sish host setup and per-instance authorization.
 
 Add the optional `codex-remote` module with `-AddPackages codex-remote` on WSL or `--add-package codex-remote` on Incus. It depends on `codex`. Sign in to Codex during onboarding to connect the instance. After onboarding succeeds, systemd starts Codex Remote Control as `ubuntu` and starts it again on subsequent instance boots. View startup and connection status inside the instance with `journalctl -b -u codex-remote-control.service`.
